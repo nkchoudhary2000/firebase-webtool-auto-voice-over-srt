@@ -15,11 +15,13 @@ import {
   HelpCircle,
   Clock,
   Layers,
-  Music
+  Copy,
+  Check,
+  AlignLeft
 } from 'lucide-react';
-import { parseSubtitles, timeToMs, msToTime } from './lib/subtitleParser';
+import { parseSubtitles, timeToMs, msToTime, convertToTextWithPauses } from './lib/subtitleParser';
 import { fetchAvailableVoices, synthesizeSpeech, DEFAULT_VOICES } from './lib/edgeTts';
-import { processVoiceOverPipeline } from './lib/ffmpegService';
+import { processVoiceOverPipeline, getCleanErrorMessage } from './lib/ffmpegService';
 
 const SAMPLE_SRT = `1
 00:00:01,000 --> 00:00:04,500
@@ -38,6 +40,7 @@ export default function App() {
   const [file, setFile] = useState(null);
   const [subtitles, setSubtitles] = useState([]);
   const [searchQuery, setSearchQuery] = useState('');
+  const [activeTab, setActiveTab] = useState('timeline'); // 'timeline' | 'textWithPauses'
   
   // Voice states
   const [voices, setVoices] = useState(DEFAULT_VOICES);
@@ -50,6 +53,10 @@ export default function App() {
   const [rate, setRate] = useState(0); // -50 to +100
   const [pitch, setPitch] = useState(0); // -50 to +50
   const [volume, setVolume] = useState(100); // 0 to 100
+
+  // Text with pauses feature state
+  const [copiedText, setCopiedText] = useState(false);
+  const [includeInitialPause, setIncludeInitialPause] = useState(true);
 
   // Processing & pipeline state
   const [isProcessing, setIsProcessing] = useState(false);
@@ -149,7 +156,8 @@ export default function App() {
         audioPreviewRef.current.onended = () => setPreviewingId(null);
       }
     } catch (err) {
-      setErrorMessage("Segment preview failed: " + err.message);
+      const cleanMsg = getCleanErrorMessage(err);
+      setErrorMessage("Segment preview failed: " + cleanMsg);
       setPreviewingId(null);
     }
   };
@@ -174,7 +182,8 @@ export default function App() {
         audioPreviewRef.current.onended = () => setTestingVoice(false);
       }
     } catch (err) {
-      setErrorMessage("Voice sample preview failed: " + err.message);
+      const cleanMsg = getCleanErrorMessage(err);
+      setErrorMessage("Voice sample preview failed: " + cleanMsg);
       setTestingVoice(false);
     }
   };
@@ -223,11 +232,31 @@ export default function App() {
 
       setResultAudio(result);
     } catch (err) {
-      console.error("Pipeline generation error:", err);
-      setErrorMessage("Voice-over generation error: " + err.message);
+      const cleanMsg = getCleanErrorMessage(err);
+      console.error("Pipeline generation error detail:", err);
+      setErrorMessage("Voice-over generation error: " + cleanMsg);
     } finally {
       setIsProcessing(false);
     }
+  };
+
+  // Generated Text with Pauses e.g. [pause: X.XXsec]
+  const formattedTextWithPauses = convertToTextWithPauses(subtitles, { includeInitialPause });
+
+  const handleCopyTextWithPauses = () => {
+    navigator.clipboard.writeText(formattedTextWithPauses);
+    setCopiedText(true);
+    setTimeout(() => setCopiedText(false), 2000);
+  };
+
+  const handleDownloadTextWithPauses = () => {
+    const element = document.createElement("a");
+    const fileBlob = new Blob([formattedTextWithPauses], { type: 'text/plain;charset=utf-8' });
+    element.href = URL.createObjectURL(fileBlob);
+    element.download = `${file?.name?.replace(/\.[^/.]+$/, "") || "subtitles"}_with_pauses.txt`;
+    document.body.appendChild(element);
+    element.click();
+    document.body.removeChild(element);
   };
 
   // Filter displayed subtitles by search
@@ -254,7 +283,7 @@ export default function App() {
             </h1>
           </div>
           <p style={{ color: 'var(--text-muted)', fontSize: '0.92rem' }}>
-            100% Client-Side Subtitle to Audio Voice-Over Converter with Edge Neural TTS & FFmpeg WASM
+            100% Client-Side Subtitle to Audio Voice-Over Converter & Text-with-Pauses Generator
           </p>
         </div>
 
@@ -275,7 +304,7 @@ export default function App() {
       <div style={{ background: 'hsla(38, 92%, 50%, 0.1)', border: '1px solid hsla(38, 92%, 50%, 0.3)', borderRadius: 'var(--radius-sm)', padding: '12px 16px', marginBottom: '24px', display: 'flex', alignItems: 'center', gap: '12px', color: 'hsl(38, 92%, 80%)', fontSize: '0.88rem' }}>
         <HelpCircle size={20} color="var(--accent-amber)" style={{ flexShrink: 0 }} />
         <div>
-          <strong>Browser Compatibility Note:</strong> Due to Microsoft Edge TTS WebSocket policies, this application works best when accessed via the <strong>Microsoft Edge Browser</strong>. Automatic Web Speech fallback is included for other browsers.
+          <strong>Browser Compatibility Note:</strong> Microsoft Edge Neural Voices connect via client WebSocket. If accessing outside Microsoft Edge, automatic Web Speech API fallback is activated seamlessly.
         </div>
       </div>
 
@@ -442,73 +471,147 @@ export default function App() {
 
         </div>
 
-        {/* Column 2: Subtitle Segment Viewer & Action Execution */}
+        {/* Column 2: Tabbed View (Subtitle Timeline OR Text with [pause: X.XXsec]) */}
         <div style={{ display: 'flex', flexDirection: 'column', gap: '24px' }}>
           
-          {/* Subtitle Segments List */}
           <div className="glass-panel" style={{ padding: '24px', display: 'flex', flexDirection: 'column', height: '100%', minHeight: '420px' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px', flexWrap: 'wrap', gap: '12px' }}>
-              <h2 style={{ fontSize: '1.1rem', fontWeight: '700', display: 'flex', alignItems: 'center', gap: '10px' }}>
-                <Layers size={18} color="var(--primary-light)" /> 3. Subtitle Timeline Segments ({filteredSubtitles.length})
-              </h2>
+            
+            {/* Tab Switching Header */}
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px', borderBottom: '1px solid var(--border-subtle)', pb: '12px', flexWrap: 'wrap', gap: '12px' }}>
+              <div style={{ display: 'flex', gap: '8px' }}>
+                <button 
+                  onClick={() => setActiveTab('timeline')} 
+                  className={activeTab === 'timeline' ? 'btn-primary' : 'btn-secondary'}
+                  style={{ padding: '8px 16px', fontSize: '0.88rem' }}
+                >
+                  <Layers size={16} /> Subtitle Timeline ({subtitles.length})
+                </button>
+                <button 
+                  onClick={() => setActiveTab('textWithPauses')} 
+                  className={activeTab === 'textWithPauses' ? 'btn-primary' : 'btn-secondary'}
+                  style={{ padding: '8px 16px', fontSize: '0.88rem', background: activeTab === 'textWithPauses' ? 'linear-gradient(135deg, hsl(186, 100%, 45%) 0%, hsl(250, 84%, 60%) 100%)' : '' }}
+                >
+                  <AlignLeft size={16} /> Text with Pauses [pause: X.XXsec]
+                </button>
+              </div>
 
-              <input 
-                type="text" 
-                placeholder="Search segment text..." 
-                value={searchQuery} 
-                onChange={(e) => setSearchQuery(e.target.value)} 
-                className="glass-input" 
-                style={{ fontSize: '0.82rem', padding: '6px 12px', minWidth: '180px' }}
-              />
-            </div>
-
-            {/* Scrollable Table */}
-            <div style={{ flex: 1, overflowY: 'auto', maxHeight: '380px', border: '1px solid var(--border-subtle)', borderRadius: 'var(--radius-sm)' }}>
-              {filteredSubtitles.length === 0 ? (
-                <div style={{ padding: '40px 20px', textAlign: 'center', color: 'var(--text-muted)' }}>
-                  {subtitles.length === 0 ? "Upload an SRT file or click 'Load Demo SRT' to populate timeline segments." : "No segments match your search query."}
-                </div>
-              ) : (
-                <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.85rem' }}>
-                  <thead>
-                    <tr style={{ background: 'hsla(224, 20%, 14%, 0.8)', borderBottom: '1px solid var(--border-subtle)', color: 'var(--text-muted)', textAlign: 'left' }}>
-                      <th style={{ padding: '10px', width: '50px' }}>#</th>
-                      <th style={{ padding: '10px', width: '110px' }}>START</th>
-                      <th style={{ padding: '10px', width: '110px' }}>END</th>
-                      <th style={{ padding: '10px' }}>SUBTITLE TEXT</th>
-                      <th style={{ padding: '10px', width: '50px', textAlign: 'center' }}>TEST</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {filteredSubtitles.map((sub, idx) => (
-                      <tr key={sub.id} style={{ borderBottom: '1px solid hsla(224, 20%, 16%, 0.5)', background: idx % 2 === 0 ? 'transparent' : 'hsla(224, 20%, 12%, 0.3)' }}>
-                        <td style={{ padding: '10px', color: 'var(--text-dim)', fontFamily: 'var(--font-mono)' }}>{sub.id}</td>
-                        <td style={{ padding: '10px', color: 'var(--accent-cyan)', fontFamily: 'var(--font-mono)', fontSize: '0.8rem' }}>{sub.startString}</td>
-                        <td style={{ padding: '10px', color: 'var(--text-muted)', fontFamily: 'var(--font-mono)', fontSize: '0.8rem' }}>{sub.endString}</td>
-                        <td style={{ padding: '10px' }}>
-                          <input 
-                            type="text" 
-                            value={sub.text} 
-                            onChange={(e) => handleTextChange(sub.id, e.target.value)} 
-                            className="glass-input"
-                            style={{ width: '100%', padding: '4px 8px', fontSize: '0.85rem' }}
-                          />
-                        </td>
-                        <td style={{ padding: '10px', textAlign: 'center' }}>
-                          <button 
-                            onClick={() => handleTestSegmentAudio(sub)} 
-                            style={{ background: previewingId === sub.id ? 'var(--primary)' : 'hsla(224, 20%, 18%, 0.8)', border: 'none', borderRadius: '4px', padding: '6px', color: '#fff', cursor: 'pointer' }}
-                            title="Preview TTS audio for this segment"
-                          >
-                            {previewingId === sub.id ? <Square size={14} /> : <Play size={14} />}
-                          </button>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
+              {activeTab === 'timeline' && (
+                <input 
+                  type="text" 
+                  placeholder="Search segment text..." 
+                  value={searchQuery} 
+                  onChange={(e) => setSearchQuery(e.target.value)} 
+                  className="glass-input" 
+                  style={{ fontSize: '0.82rem', padding: '6px 12px', minWidth: '160px' }}
+                />
               )}
             </div>
+
+            {/* TAB 1: Subtitle Timeline Table */}
+            {activeTab === 'timeline' && (
+              <div style={{ flex: 1, overflowY: 'auto', maxHeight: '380px', border: '1px solid var(--border-subtle)', borderRadius: 'var(--radius-sm)' }}>
+                {filteredSubtitles.length === 0 ? (
+                  <div style={{ padding: '40px 20px', textAlign: 'center', color: 'var(--text-muted)' }}>
+                    {subtitles.length === 0 ? "Upload an SRT file or click 'Load Demo SRT' to populate timeline segments." : "No segments match your search query."}
+                  </div>
+                ) : (
+                  <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.85rem' }}>
+                    <thead>
+                      <tr style={{ background: 'hsla(224, 20%, 14%, 0.8)', borderBottom: '1px solid var(--border-subtle)', color: 'var(--text-muted)', textAlign: 'left' }}>
+                        <th style={{ padding: '10px', width: '50px' }}>#</th>
+                        <th style={{ padding: '10px', width: '110px' }}>START</th>
+                        <th style={{ padding: '10px', width: '110px' }}>END</th>
+                        <th style={{ padding: '10px' }}>SUBTITLE TEXT</th>
+                        <th style={{ padding: '10px', width: '50px', textAlign: 'center' }}>TEST</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {filteredSubtitles.map((sub, idx) => (
+                        <tr key={sub.id} style={{ borderBottom: '1px solid hsla(224, 20%, 16%, 0.5)', background: idx % 2 === 0 ? 'transparent' : 'hsla(224, 20%, 12%, 0.3)' }}>
+                          <td style={{ padding: '10px', color: 'var(--text-dim)', fontFamily: 'var(--font-mono)' }}>{sub.id}</td>
+                          <td style={{ padding: '10px', color: 'var(--accent-cyan)', fontFamily: 'var(--font-mono)', fontSize: '0.8rem' }}>{sub.startString}</td>
+                          <td style={{ padding: '10px', color: 'var(--text-muted)', fontFamily: 'var(--font-mono)', fontSize: '0.8rem' }}>{sub.endString}</td>
+                          <td style={{ padding: '10px' }}>
+                            <input 
+                              type="text" 
+                              value={sub.text} 
+                              onChange={(e) => handleTextChange(sub.id, e.target.value)} 
+                              className="glass-input"
+                              style={{ width: '100%', padding: '4px 8px', fontSize: '0.85rem' }}
+                            />
+                          </td>
+                          <td style={{ padding: '10px', textAlign: 'center' }}>
+                            <button 
+                              onClick={() => handleTestSegmentAudio(sub)} 
+                              style={{ background: previewingId === sub.id ? 'var(--primary)' : 'hsla(224, 20%, 18%, 0.8)', border: 'none', borderRadius: '4px', padding: '6px', color: '#fff', cursor: 'pointer' }}
+                              title="Preview TTS audio for this segment"
+                            >
+                              {previewingId === sub.id ? <Square size={14} /> : <Play size={14} />}
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
+              </div>
+            )}
+
+            {/* TAB 2: Formatted Text with Pauses [pause: X.XXsec] */}
+            {activeTab === 'textWithPauses' && (
+              <div style={{ display: 'flex', flexDirection: 'column', flex: 1, gap: '14px' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px' }}>
+                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', cursor: 'pointer', fontSize: '0.85rem', color: 'var(--text-muted)' }}>
+                    <input 
+                      type="checkbox" 
+                      checked={includeInitialPause} 
+                      onChange={(e) => setIncludeInitialPause(e.target.checked)} 
+                      style={{ accentColor: 'var(--primary)' }}
+                    />
+                    Include initial start delay pause tag
+                  </label>
+
+                  <div style={{ display: 'flex', gap: '8px' }}>
+                    <button 
+                      onClick={handleCopyTextWithPauses} 
+                      disabled={!formattedTextWithPauses}
+                      className="btn-secondary" 
+                      style={{ padding: '6px 12px', fontSize: '0.82rem' }}
+                    >
+                      {copiedText ? <Check size={14} color="var(--accent-emerald)" /> : <Copy size={14} />}
+                      {copiedText ? "Copied!" : "Copy Text"}
+                    </button>
+                    
+                    <button 
+                      onClick={handleDownloadTextWithPauses} 
+                      disabled={!formattedTextWithPauses}
+                      className="btn-secondary" 
+                      style={{ padding: '6px 12px', fontSize: '0.82rem' }}
+                    >
+                      <Download size={14} /> Download .txt
+                    </button>
+                  </div>
+                </div>
+
+                <textarea 
+                  readOnly 
+                  value={formattedTextWithPauses || "Upload an SRT file to generate text with [pause: X.XXsec] markers automatically."}
+                  className="glass-input"
+                  style={{ 
+                    flex: 1, 
+                    minHeight: '260px', 
+                    width: '100%', 
+                    fontFamily: 'var(--font-mono)', 
+                    fontSize: '0.9rem', 
+                    lineHeight: '1.6', 
+                    resize: 'none',
+                    background: 'hsla(224, 25%, 8%, 0.9)',
+                    padding: '16px',
+                    color: formattedTextWithPauses ? 'var(--text-main)' : 'var(--text-dim)'
+                  }}
+                />
+              </div>
+            )}
 
             {/* Pipeline Action Panel */}
             <div style={{ marginTop: '20px', paddingTop: '16px', borderTop: '1px solid var(--border-subtle)' }}>

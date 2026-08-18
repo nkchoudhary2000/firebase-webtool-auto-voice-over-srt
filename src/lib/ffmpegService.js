@@ -5,6 +5,21 @@ import { synthesizeSpeech } from './edgeTts';
 let ffmpegInstance = null;
 
 /**
+ * Format error object safely into clean human-readable string without returning 'undefined'.
+ */
+export function getCleanErrorMessage(err) {
+  if (!err) return "An unknown error occurred during audio processing.";
+  if (typeof err === "string") return err;
+  if (err.message && typeof err.message === "string") return err.message;
+  if (err.reason && typeof err.reason === "string") return err.reason;
+  try {
+    const str = JSON.stringify(err);
+    if (str && str !== '{}') return str;
+  } catch (_) {}
+  return String(err) || "Unknown error";
+}
+
+/**
  * Get or initialize the shared FFmpeg WebAssembly instance.
  * @param {Function} onLogCallback 
  * @returns {Promise<FFmpeg>}
@@ -145,13 +160,15 @@ export async function processVoiceOverPipeline(subtitles, selectedVoice, voiceOp
     await ffmpeg.writeFile('concat.txt', concatTextContent);
     filesToDelete.push('concat.txt');
 
-    // Run FFmpeg concatenation
+    // Run FFmpeg concatenation with sample rate resampling (-ar 24000 -ac 1 -b:a 48k) to prevent codec mismatch exit errors
     const outputFileName = 'output_voiceover.mp3';
     await ffmpeg.exec([
       '-f', 'concat',
       '-safe', '0',
       '-i', 'concat.txt',
-      '-c', 'copy',
+      '-ar', '24000',
+      '-ac', '1',
+      '-b:a', '48k',
       outputFileName
     ]);
 
@@ -175,6 +192,10 @@ export async function processVoiceOverPipeline(subtitles, selectedVoice, voiceOp
       totalDurationSec: (timelineCurrentLengthMs / 1000).toFixed(1)
     };
 
+  } catch (pipelineErr) {
+    const cleanMsg = getCleanErrorMessage(pipelineErr);
+    console.error("FFmpeg pipeline error detail:", pipelineErr, "Clean message:", cleanMsg);
+    throw new Error(cleanMsg);
   } finally {
     // Crucial Memory Management: Cleanup virtual filesystem to prevent browser memory leaks
     for (const fileName of filesToDelete) {

@@ -24,7 +24,7 @@ export function timeToMs(timeStr) {
     seconds = parseFloat(parts[2]) || 0;
   } else if (parts.length === 2) {
     minutes = parseFloat(parts[0]) || 0;
-    seconds = parseFloat(parts[1]) || 0;
+    seconds = parseFloat(parts[2]) || 0;
   } else {
     seconds = parseFloat(parts[0]) || 0;
   }
@@ -125,4 +125,42 @@ export function parseSubtitles(rawContent) {
 
   // Sort by startTime
   return subtitles.sort((a, b) => a.startTime - b.startTime);
+}
+
+/**
+ * Convert subtitle array to plain text paragraph with pause tags e.g. [pause: X.XXsec]
+ * @param {Array<{startTime: number, endTime: number, text: string}>} subtitles
+ * @param {object} options { includeInitialPause: boolean, minPauseMs: number }
+ * @returns {string}
+ */
+export function convertToTextWithPauses(subtitles, options = { includeInitialPause: true, minPauseMs: 100 }) {
+  if (!subtitles || subtitles.length === 0) return '';
+  
+  let result = '';
+  
+  // Optional initial pause if first subtitle starts after 0ms
+  if (options?.includeInitialPause && subtitles[0].startTime >= (options?.minPauseMs || 100)) {
+    const initialPauseSec = (subtitles[0].startTime / 1000).toFixed(2);
+    result += `[pause: ${initialPauseSec}sec] `;
+  }
+
+  for (let i = 0; i < subtitles.length; i++) {
+    const current = subtitles[i];
+    result += current.text;
+
+    if (i < subtitles.length - 1) {
+      const next = subtitles[i + 1];
+      // Pause is time between current subtitle end and next subtitle start
+      const pauseMs = next.startTime - current.endTime;
+      
+      if (pauseMs >= (options?.minPauseMs || 100)) {
+        const pauseSec = (pauseMs / 1000).toFixed(2);
+        result += ` [pause: ${pauseSec}sec] `;
+      } else {
+        result += ' ';
+      }
+    }
+  }
+
+  return result.trim();
 }
