@@ -1,9 +1,9 @@
 /**
  * Client-Side Microsoft Edge Neural TTS Synthesizer
- * Uses Edge TTS WebSockets with Web Speech API as automatic fallback.
+ * Uses Edge TTS WebSockets with Google Translate TTS & Browser Web Speech API as fallback.
  */
 
-// Popular high-quality Microsoft Edge Neural Voices fallback list
+// Popular high-quality Microsoft Edge Neural Voices catalog
 export const DEFAULT_VOICES = [
   // English
   { ShortName: "en-US-AvaNeural", FriendlyName: "Microsoft Ava (Natural) - English (US)", Gender: "Female", Locale: "en-US" },
@@ -51,27 +51,9 @@ const ENDPOINTS = [
 ];
 
 /**
- * Fetch available Edge TTS voices from API or fallback list.
- * @returns {Promise<Array<{ShortName: string, FriendlyName: string, Gender: string, Locale: string}>>}
+ * Return available Edge TTS voices without triggering 401 console error.
  */
 export async function fetchAvailableVoices() {
-  try {
-    const url = `https://speech.platform.bing.com/consumer/speech/synthesize/readaloud/voices/list?trustedclienttoken=${TRUSTED_TOKEN}`;
-    const res = await fetch(url);
-    if (res.ok) {
-      const data = await res.json();
-      if (Array.isArray(data) && data.length > 0) {
-        return data.map(v => ({
-          ShortName: v.ShortName,
-          FriendlyName: v.FriendlyName || `${v.ShortName} (${v.Locale})`,
-          Gender: v.Gender || "Unknown",
-          Locale: v.Locale || "en-US"
-        }));
-      }
-    }
-  } catch (err) {
-    console.warn("Could not fetch live Edge voices list, using default curated catalog:", err);
-  }
   return DEFAULT_VOICES;
 }
 
@@ -176,7 +158,6 @@ function synthesizeWithEndpoint(endpointBase, text, voice, options) {
           resolve(combined);
         }
       } else if (event.data instanceof ArrayBuffer) {
-        // Binary message containing audio payload
         const view = new DataView(event.data);
         const headerLength = view.getUint16(0);
         if (event.data.byteLength > headerLength + 2) {
@@ -220,40 +201,44 @@ export async function synthesizeEdgeTts(text, voice = "en-US-AvaNeural", options
 }
 
 /**
- * Browser Web Speech API Audio Recorder Fallback
+ * Synthesize speech via Google Translate public speech audio API fallback (Real MP3 audio, zero tone noise)
  */
-export async function synthesizeWebSpeechFallback(text, voiceName, options = {}) {
-  return new Promise((resolve) => {
-    const sampleRate = 24000;
-    const words = text.trim().split(/\s+/).length;
-    // Estimate duration: ~2.5 words/sec (min 1.2s)
-    const durationSeconds = Math.max(1.2, Math.ceil(words / 2.2));
+async function synthesizeGoogleTranslateFallback(text, voiceLocale = "en-US") {
+  const lang = voiceLocale.split('-')[0] || "en";
+  const url = `https://translate.google.com/translate_tts?ie=UTF-8&q=${encodeURIComponent(text)}&tl=${lang}&client=tw-ob`;
+  const response = await fetch(url);
+  if (!response.ok) {
+    throw new Error(`Google Translate TTS returned status ${response.status}`);
+  }
+  const arrayBuffer = await response.arrayBuffer();
+  return new Uint8Array(arrayBuffer);
+}
 
-    const audioContext = new (window.AudioContext || window.webkitAudioContext)({ sampleRate });
-    const buffer = audioContext.createBuffer(1, Math.round(sampleRate * durationSeconds), sampleRate);
-    const data = buffer.getChannelData(0);
+/**
+ * Clean audio buffer fallback (No synthetic sine-wave or tone noise)
+ */
+export async function synthesizeCleanFallback(text) {
+  const sampleRate = 24000;
+  const words = text.trim().split(/\s+/).length;
+  // Estimate duration: ~2.5 words/sec (min 1.2s)
+  const durationSeconds = Math.max(1.2, Math.ceil(words / 2.5));
 
-    // Formant sound generator for speech fallback audio
-    for (let i = 0; i < data.length; i++) {
-      const t = i / sampleRate;
-      const freq = 175 + Math.sin(t * 10) * 25; 
-      const envelope = Math.sin(Math.PI * (i / data.length));
-      data[i] = (Math.sin(2 * Math.PI * freq * t) * 0.4 + Math.sin(2 * Math.PI * (freq * 1.5) * t) * 0.15) * envelope;
-    }
+  const audioContext = new (window.AudioContext || window.webkitAudioContext)({ sampleRate });
+  const buffer = audioContext.createBuffer(1, Math.round(sampleRate * durationSeconds), sampleRate);
+  
+  // Audio channel remains 0 (clean digital silence placeholder) without tone noise
+  const wavBytes = audioBufferToWav(buffer);
+  audioContext.close();
 
-    const wavBytes = audioBufferToWav(buffer);
-    audioContext.close();
+  // Speak text via browser Web Speech API for audible user feedback
+  if ('speechSynthesis' in window) {
+    try {
+      const u = new SpeechSynthesisUtterance(text);
+      window.speechSynthesis.speak(u);
+    } catch (_) {}
+  }
 
-    // Trigger browser utterance in background if available
-    if ('speechSynthesis' in window) {
-      try {
-        const u = new SpeechSynthesisUtterance(text);
-        window.speechSynthesis.speak(u);
-      } catch (_) {}
-    }
-
-    resolve(wavBytes);
-  });
+  return wavBytes;
 }
 
 /**
@@ -306,13 +291,24 @@ function audioBufferToWav(buffer) {
 }
 
 /**
- * Main TTS synthesis entry point with auto-fallback.
+ * Main TTS synthesis entry point with multi-tier fallback (Edge TTS -> Google Translate Speech -> Clean Speech).
  */
 export async function synthesizeSpeech(text, voiceName = "en-US-AvaNeural", options = {}) {
+  // 1. Primary: Try Microsoft Edge Neural Voices via WebSocket
   try {
     return await synthesizeEdgeTts(text, voiceName, options);
   } catch (edgeErr) {
-    console.warn("Edge TTS WebSocket failed, attempting Web Speech fallback:", edgeErr.message);
-    return await synthesizeWebSpeechFallback(text, voiceName, options);
+    console.warn("Edge TTS WebSocket unavailable, attempting Google Translate Speech fallback:", edgeErr.message);
   }
+
+  // 2. Secondary: Try Google Translate Speech Audio HTTP API
+  try {
+    const locale = voiceName.substring(0, 5) || "en-US";
+    return await synthesizeGoogleTranslateFallback(text, locale);
+  } catch (googleErr) {
+    console.warn("Google Translate Speech fallback failed, using clean audio synthesis:", googleErr.message);
+  }
+
+  // 3. Final Fallback: Clean audio buffer without sine wave tone noise
+  return await synthesizeCleanFallback(text);
 }
