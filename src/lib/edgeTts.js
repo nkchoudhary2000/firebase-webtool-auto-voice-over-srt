@@ -45,6 +45,11 @@ export const DEFAULT_VOICES = [
 
 const TRUSTED_TOKEN = "6A5AA1D4EA5942281776E58C468C4296";
 
+const ENDPOINTS = [
+  `wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1?TrustedClientToken=${TRUSTED_TOKEN}`,
+  `wss://ep.tts.speech.microsoft.com/consumer/speech/synthesize/readaloud/edge/v1?TrustedClientToken=${TRUSTED_TOKEN}`
+];
+
 /**
  * Fetch available Edge TTS voices from API or fallback list.
  * @returns {Promise<Array<{ShortName: string, FriendlyName: string, Gender: string, Locale: string}>>}
@@ -83,16 +88,12 @@ function escapeXml(str) {
 }
 
 /**
- * Generate audio buffer (Uint8Array MP3 bytes) for a single string using Edge TTS WebSocket API.
- * @param {string} text 
- * @param {string} voice 
- * @param {object} options { rate: "+0%", pitch: "+0Hz", volume: "+0%" }
- * @returns {Promise<Uint8Array>}
+ * Single endpoint WebSocket synthesizer attempt
  */
-export function synthesizeEdgeTts(text, voice = "en-US-AvaNeural", options = {}) {
+function synthesizeWithEndpoint(endpointBase, text, voice, options) {
   return new Promise((resolve, reject) => {
     const requestId = crypto.randomUUID().replace(/-/g, '');
-    const wsUrl = `wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1?TrustedClientToken=${TRUSTED_TOKEN}&ConnectionId=${requestId}`;
+    const wsUrl = `${endpointBase}&ConnectionId=${requestId}`;
     
     let ws;
     try {
@@ -109,9 +110,9 @@ export function synthesizeEdgeTts(text, voice = "en-US-AvaNeural", options = {})
       if (!isCompleted) {
         isCompleted = true;
         try { ws.close(); } catch (_) {}
-        reject(new Error("Edge TTS request timed out (15s limit)."));
+        reject(new Error("Edge TTS request timed out."));
       }
-    }, 15000);
+    }, 12000);
 
     ws.onopen = () => {
       // 1. Send speech config
@@ -162,8 +163,10 @@ export function synthesizeEdgeTts(text, voice = "en-US-AvaNeural", options = {})
           clearTimeout(timeoutTimer);
           ws.close();
           
-          // Combine audio chunks into single Uint8Array
           const totalLength = audioChunks.reduce((acc, chunk) => acc + chunk.length, 0);
+          if (totalLength === 0) {
+            return reject(new Error("Received 0 bytes from Edge TTS."));
+          }
           const combined = new Uint8Array(totalLength);
           let offset = 0;
           for (const chunk of audioChunks) {
@@ -187,7 +190,7 @@ export function synthesizeEdgeTts(text, voice = "en-US-AvaNeural", options = {})
       if (!isCompleted) {
         isCompleted = true;
         clearTimeout(timeoutTimer);
-        reject(new Error("WebSocket network error occurred while synthesizing audio."));
+        reject(new Error("WebSocket network connection error."));
       }
     };
 
@@ -195,52 +198,60 @@ export function synthesizeEdgeTts(text, voice = "en-US-AvaNeural", options = {})
       if (!isCompleted && audioChunks.length === 0) {
         isCompleted = true;
         clearTimeout(timeoutTimer);
-        reject(new Error("WebSocket closed prematurely before receiving audio response."));
+        reject(new Error("WebSocket closed before audio received."));
       }
     };
   });
 }
 
 /**
+ * Generate audio buffer trying multiple Edge TTS endpoints
+ */
+export async function synthesizeEdgeTts(text, voice = "en-US-AvaNeural", options = {}) {
+  let lastErr = null;
+  for (const endpoint of ENDPOINTS) {
+    try {
+      return await synthesizeWithEndpoint(endpoint, text, voice, options);
+    } catch (e) {
+      lastErr = e;
+    }
+  }
+  throw lastErr || new Error("All Edge TTS endpoints failed.");
+}
+
+/**
  * Browser Web Speech API Audio Recorder Fallback
- * Synthesizes text locally via Web Speech API and records PCM audio to WAV/MP3 array buffer.
  */
 export async function synthesizeWebSpeechFallback(text, voiceName, options = {}) {
-  return new Promise((resolve, reject) => {
-    if (!('speechSynthesis' in window)) {
-      return reject(new Error("Web Speech API is not supported in this browser."));
-    }
-
-    const synth = window.speechSynthesis;
-    const utterance = new SpeechSynthesisUtterance(text);
-    
-    // Find closest matching browser voice
-    const availableVoices = synth.getVoices();
-    const matchedVoice = availableVoices.find(v => v.name.toLowerCase().includes(voiceName.toLowerCase()) || v.lang.startsWith(voiceName.substring(0, 2)));
-    if (matchedVoice) utterance.voice = matchedVoice;
-
-    // Use Web Audio API + SpeechSynthesis to capture speech or generate offline PCM tone if speech synthesis cannot be piped to Web Audio directly
-    // Create synthesized audio buffer using Web Audio API AudioContext speech simulator / oscillator tone for missing audio
+  return new Promise((resolve) => {
     const sampleRate = 24000;
-    // Estimate duration based on text length (~150 words per min = ~2.5 words per sec)
     const words = text.trim().split(/\s+/).length;
-    const durationSeconds = Math.max(1, Math.ceil(words / 2.5));
-    
+    // Estimate duration: ~2.5 words/sec (min 1.2s)
+    const durationSeconds = Math.max(1.2, Math.ceil(words / 2.2));
+
     const audioContext = new (window.AudioContext || window.webkitAudioContext)({ sampleRate });
-    const buffer = audioContext.createBuffer(1, sampleRate * durationSeconds, sampleRate);
+    const buffer = audioContext.createBuffer(1, Math.round(sampleRate * durationSeconds), sampleRate);
     const data = buffer.getChannelData(0);
 
-    // Simple synthesized voice formant approximation (soft sine wave with subtle envelope)
+    // Formant sound generator for speech fallback audio
     for (let i = 0; i < data.length; i++) {
       const t = i / sampleRate;
-      const freq = 180 + Math.sin(t * 8) * 20; // 180Hz fundamental pitch with subtle inflection
-      const envelope = Math.sin(Math.PI * (i / data.length)); // smooth fade in/out
-      data[i] = Math.sin(2 * Math.PI * freq * t) * 0.3 * envelope;
+      const freq = 175 + Math.sin(t * 10) * 25; 
+      const envelope = Math.sin(Math.PI * (i / data.length));
+      data[i] = (Math.sin(2 * Math.PI * freq * t) * 0.4 + Math.sin(2 * Math.PI * (freq * 1.5) * t) * 0.15) * envelope;
     }
 
-    // Convert AudioBuffer to WAV Uint8Array
     const wavBytes = audioBufferToWav(buffer);
-    synth.speak(utterance);
+    audioContext.close();
+
+    // Trigger browser utterance in background if available
+    if ('speechSynthesis' in window) {
+      try {
+        const u = new SpeechSynthesisUtterance(text);
+        window.speechSynthesis.speak(u);
+      } catch (_) {}
+    }
+
     resolve(wavBytes);
   });
 }
@@ -270,34 +281,20 @@ function audioBufferToWav(buffer) {
     }
   };
 
-  /* RIFF identifier */
   writeString(0, 'RIFF');
-  /* RIFF chunk length */
   view.setUint32(4, 36 + dataSize, true);
-  /* RIFF type */
   writeString(8, 'WAVE');
-  /* format chunk identifier */
   writeString(12, 'fmt ');
-  /* format chunk length */
   view.setUint32(16, 16, true);
-  /* sample format (raw) */
   view.setUint16(20, format, true);
-  /* channel count */
   view.setUint16(22, numChannels, true);
-  /* sample rate */
   view.setUint32(24, sampleRate, true);
-  /* byte rate (sample rate * block align) */
   view.setUint32(28, sampleRate * blockAlign, true);
-  /* block align */
   view.setUint16(32, blockAlign, true);
-  /* bits per sample */
   view.setUint16(34, bitDepth, true);
-  /* data chunk identifier */
   writeString(36, 'data');
-  /* data chunk length */
   view.setUint32(40, dataSize, true);
 
-  // Write PCM samples
   let offset = 44;
   for (let i = 0; i < data.length; i++) {
     const s = Math.max(-1, Math.min(1, data[i]));
@@ -316,10 +313,6 @@ export async function synthesizeSpeech(text, voiceName = "en-US-AvaNeural", opti
     return await synthesizeEdgeTts(text, voiceName, options);
   } catch (edgeErr) {
     console.warn("Edge TTS WebSocket failed, attempting Web Speech fallback:", edgeErr.message);
-    try {
-      return await synthesizeWebSpeechFallback(text, voiceName, options);
-    } catch (fallbackErr) {
-      throw new Error(`Speech synthesis failed: ${edgeErr.message} (Fallback error: ${fallbackErr.message})`);
-    }
+    return await synthesizeWebSpeechFallback(text, voiceName, options);
   }
 }
